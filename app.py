@@ -2,228 +2,258 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
-from datetime import datetime
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 st.set_page_config(page_title="₹ RUPEES", page_icon="₹", layout="wide")
-
-st.markdown("""
-<style>
-.block-container {padding-top: 1.4rem;}
-h1 {letter-spacing: 1px;}
-[data-testid="stMetric"] {background: #111827; padding: 14px; border-radius: 10px;}
-</style>
-""", unsafe_allow_html=True)
-
 st.title("₹ RUPEES")
-st.caption("TRADING TERMINAL  |  FREE YAHOO FINANCE DATA  |  TRIAL VERSION")
+st.caption("TRADING TERMINAL | FREE YAHOO FINANCE DATA | ATR RENKO TECHNICAL CHARTS")
+
+TF = {
+    "15min": ("60d", "15m", None),
+    "30min": ("60d", "30m", None),
+    "3hrs": ("730d", "60m", "3h"),
+    "1day": ("5y", "1d", None),
+    "1week": ("10y", "1wk", None),
+    "M": ("max", "1mo", None),
+    "Y": ("max", "1mo", "1y"),
+}
 
 @st.cache_data(ttl=300, show_spinner=False)
-def load_history(symbol, period="1y", interval="1d"):
-    data = yf.download(symbol, period=period, interval=interval, progress=False, auto_adjust=False)
-    if data is None or data.empty:
-        return pd.DataFrame()
-    if isinstance(data.columns, pd.MultiIndex):
-        data.columns = data.columns.get_level_values(0)
-    return data.dropna(how="all")
-
-def fmt_num(value):
+def get_data(symbol, period, interval):
     try:
-        return f"{float(value):,.2f}"
+        d = yf.download(symbol, period=period, interval=interval, auto_adjust=False,
+                        progress=False, threads=False)
+        if d is None or d.empty:
+            return pd.DataFrame()
+        if isinstance(d.columns, pd.MultiIndex):
+            d.columns = d.columns.get_level_values(0)
+        cols = ["Open", "High", "Low", "Close", "Volume"]
+        if not set(cols).issubset(d.columns):
+            return pd.DataFrame()
+        return d[cols].dropna(subset=["Open", "High", "Low", "Close"])
     except Exception:
-        return "—"
+        return pd.DataFrame()
 
-def add_indicators(df):
-    df = df.copy()
-    close = df["Close"]
-    df["EMA20"] = close.ewm(span=20, adjust=False).mean()
-    df["EMA50"] = close.ewm(span=50, adjust=False).mean()
-    delta = close.diff()
+def resample_data(d, rule):
+    if d.empty or not rule:
+        return d
+    return d.resample(rule).agg({
+        "Open":"first", "High":"max", "Low":"min", "Close":"last", "Volume":"sum"
+    }).dropna(subset=["Open","High","Low","Close"])
+
+def indicators(d):
+    x = d.copy()
+    c, h, l = x.Close, x.High, x.Low
+    prev = c.shift()
+    tr = pd.concat([h-l, (h-prev).abs(), (l-prev).abs()], axis=1).max(axis=1)
+    x["ATR"] = tr.ewm(alpha=1/14, adjust=False).mean()
+    x["EMA20"] = c.ewm(span=20, adjust=False).mean()
+    x["EMA50"] = c.ewm(span=50, adjust=False).mean()
+    x["SMA200"] = c.rolling(200).mean()
+    delta = c.diff()
     gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
-    df["RSI"] = 100 - (100 / (1 + rs))
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
-    df["MACD"] = ema12 - ema26
-    df["Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
-    df["AvgVolume20"] = df["Volume"].rolling(20).mean()
-    df["RelVolume"] = df["Volume"] / df["AvgVolume20"].replace(0, np.nan)
-    return df
+    x["RSI"] = 100 - 100/(1+rs)
+    e12, e26 = c.ewm(span=12, adjust=False).mean(), c.ewm(span=26, adjust=False).mean()
+    x["MACD"] = e12-e26
+    x["MACD_Signal"] = x.MACD.ewm(span=9, adjust=False).mean()
+    x["MACD_Hist"] = x.MACD-x.MACD_Signal
+    # Supertrend (10, 3)
+    atr10 = tr.ewm(alpha=1/10, adjust=False).mean()
+    mid = (h+l)/2
+    upper, lower = mid+3*atr10, mid-3*atr10
+    fu, fl = upper.copy(), lower.copy()
+    for i in range(1, len(x)):
+        fu.iloc[i] = upper.iloc[i] if upper.iloc[i] < fu.iloc[i-1] or c.iloc[i-1] > fu.iloc[i-1] else fu.iloc[i-1]
+        fl.iloc[i] = lower.iloc[i] if lower.iloc[i] > fl.iloc[i-1] or c.iloc[i-1] < fl.iloc[i-1] else fl.iloc[i-1]
+    st_line = pd.Series(index=x.index, dtype=float)
+    direction = pd.Series(index=x.index, dtype=int)
+    if len(x):
+        direction.iloc[0], st_line.iloc[0] = 1, fl.iloc[0]
+    for i in range(1, len(x)):
+        if direction.iloc[i-1] == 1:
+            direction.iloc[i] = -1 if c.iloc[i] < fl.iloc[i] else 1
+        else:
+            direction.iloc[i] = 1 if c.iloc[i] > fu.iloc[i] else -1
+        st_line.iloc[i] = fl.iloc[i] if direction.iloc[i] == 1 else fu.iloc[i]
+    x["Supertrend"], x["ST_Direction"] = st_line, direction
+    return x
 
-@st.cache_data(ttl=300, show_spinner=False)
-def market_quote(symbol):
-    hist = load_history(symbol, "5d", "1d")
-    if hist.empty:
-        return None
-    close = hist["Close"].dropna()
-    if close.empty:
-        return None
-    latest = float(close.iloc[-1])
-    previous = float(close.iloc[-2]) if len(close) > 1 else latest
-    change = latest - previous
-    pct = (change / previous * 100) if previous else 0
-    return latest, change, pct
+def pivots(d):
+    if len(d) < 2: return {}
+    p = d.iloc[-2]
+    h, l, c = float(p.High), float(p.Low), float(p.Close)
+    pp = (h+l+c)/3
+    return {"P":pp, "R1":2*pp-l, "S1":2*pp-h,
+            "R2":pp+(h-l), "S2":pp-(h-l),
+            "R3":h+2*(pp-l), "S3":l-2*(h-pp)}
+
+def fibonacci(d):
+    s = d.tail(min(120, len(d)))
+    hi, lo = float(s.High.max()), float(s.Low.min())
+    top, bottom = max(hi,lo), min(hi,lo)
+    diff = top-bottom
+    if diff <= 0: return {}
+    return {"0%":top, "23.6%":top-.236*diff, "38.2%":top-.382*diff,
+            "50%":top-.5*diff, "61.8%":top-.618*diff,
+            "78.6%":top-.786*diff, "100%":bottom}
+
+def atr_renko(d):
+    # ATR(14) based standard Renko snapshot; brick size recalculates on refresh/timeframe change.
+    brick = float(d.ATR.iloc[-1])
+    if not np.isfinite(brick) or brick <= 0: return pd.DataFrame(), np.nan
+    level, bricks = float(d.Close.iloc[0]), []
+    for ts, val in d.Close.iloc[1:].items():
+        price = float(val)
+        while price >= level + brick:
+            nxt = level + brick
+            bricks.append((ts, level, nxt, "Up"))
+            level = nxt
+        while price <= level - brick:
+            nxt = level - brick
+            bricks.append((ts, level, nxt, "Down"))
+            level = nxt
+    return pd.DataFrame(bricks, columns=["Date","Open","Close","Direction"]), brick
 
 with st.sidebar:
     st.header("₹ RUPEES")
-    page = st.radio("Navigation", [
-        "Market Snapshot", "Equity", "Charts & Analysis",
-        "Watchlist", "Paper Trading", "About"
-    ])
-    st.caption("Yahoo Finance data may be delayed or incomplete.")
+    page = st.radio("Navigation", ["Market Snapshot","Equity","Charts & Analysis","Watchlist","Paper Trading","About"])
+    st.caption("Yahoo data can be delayed, rate-limited or incomplete.")
     if st.button("Refresh data", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
 
-if page == "Market Snapshot":
-    st.subheader("Market Snapshot")
-    indices = [
-        ("NIFTY 50", "^NSEI"),
-        ("BANK NIFTY", "^NSEBANK"),
-        ("SENSEX", "^BSESN"),
-        ("INDIA VIX", "^INDIAVIX"),
-    ]
-    cols = st.columns(4)
-    for col, (name, symbol) in zip(cols, indices):
-        with col:
-            q = market_quote(symbol)
-            if q:
-                price, change, pct = q
-                st.metric(name, fmt_num(price), f"{change:+.2f} ({pct:+.2f}%)")
+if page == "Charts & Analysis":
+    st.subheader("Advanced Technical Charts")
+    a,b = st.columns([2,1])
+    symbol = a.text_input("Yahoo symbol", "RELIANCE.NS").strip().upper()
+    timeframe = b.selectbox("Timeframe", list(TF.keys()), index=3)
+    chart_type = st.radio("Chart type", ["Candlestick", "ATR Renko"], horizontal=True)
+    c1,c2,c3,c4,c5 = st.columns(5)
+    show_pivot = c1.checkbox("Pivot", True)
+    show_fib = c2.checkbox("Fibonacci", True)
+    show_st = c3.checkbox("Supertrend", True)
+    show_ma = c4.checkbox("Moving Averages", True)
+    show_vol = c5.checkbox("Volume", True)
+
+    if st.button("Load Advanced Chart", type="primary"):
+        period, interval, rule = TF[timeframe]
+        raw = get_data(symbol, period, interval)
+        raw = resample_data(raw, rule)
+        data = indicators(raw) if not raw.empty else pd.DataFrame()
+        st.session_state["adv_data"] = data
+        st.session_state["adv_symbol"] = symbol
+        st.session_state["adv_tf"] = timeframe
+        st.session_state["adv_type"] = chart_type
+        st.session_state["adv_flags"] = (show_pivot,show_fib,show_st,show_ma,show_vol)
+
+    d = st.session_state.get("adv_data", pd.DataFrame())
+    if isinstance(d, pd.DataFrame) and not d.empty:
+        symbol = st.session_state.get("adv_symbol", symbol)
+        timeframe = st.session_state.get("adv_tf", timeframe)
+        chart_type = st.session_state.get("adv_type", chart_type)
+        show_pivot,show_fib,show_st,show_ma,show_vol = st.session_state.get("adv_flags",(True,True,True,True,True))
+        last = d.iloc[-1]
+        m = st.columns(5)
+        m[0].metric("Close", f"₹{last.Close:,.2f}")
+        m[1].metric("ATR (14)", f"{last.ATR:.2f}")
+        m[2].metric("RSI (14)", f"{last.RSI:.2f}" if pd.notna(last.RSI) else "—")
+        m[3].metric("MACD", f"{last.MACD:.2f}")
+        m[4].metric("Supertrend", "Bullish" if last.ST_Direction == 1 else "Bearish")
+        st.caption(f"{symbol} | {timeframe} | Last candle: {d.index[-1]} | Yahoo Finance")
+
+        pv, fib = pivots(d), fibonacci(d)
+        if chart_type == "Candlestick":
+            rows = 4 if show_vol else 3
+            fig = make_subplots(rows=rows, cols=1, shared_xaxes=True,
+                vertical_spacing=.035, row_heights=[.58,.16,.16,.10] if show_vol else [.65,.18,.17],
+                subplot_titles=["Price / Levels","RSI (14)","MACD","Volume"] if show_vol else ["Price / Levels","RSI (14)","MACD"])
+            fig.add_trace(go.Candlestick(x=d.index,open=d.Open,high=d.High,low=d.Low,close=d.Close,name="Price"),row=1,col=1)
+            if show_ma:
+                for col,name in [("EMA20","EMA 20"),("EMA50","EMA 50"),("SMA200","SMA 200")]:
+                    fig.add_trace(go.Scatter(x=d.index,y=d[col],name=name),row=1,col=1)
+            if show_st:
+                fig.add_trace(go.Scatter(x=d.index,y=d.Supertrend,name="Supertrend"),row=1,col=1)
+            if show_pivot:
+                for name,val in pv.items(): fig.add_hline(y=val,line_dash="dot",annotation_text=name,row=1,col=1)
+            if show_fib:
+                for name,val in fib.items(): fig.add_hline(y=val,line_dash="dash",annotation_text="Fib "+name,row=1,col=1)
+            fig.add_trace(go.Scatter(x=d.index,y=d.RSI,name="RSI"),row=2,col=1)
+            fig.add_hline(y=70,line_dash="dash",row=2,col=1); fig.add_hline(y=30,line_dash="dash",row=2,col=1)
+            fig.add_trace(go.Scatter(x=d.index,y=d.MACD,name="MACD"),row=3,col=1)
+            fig.add_trace(go.Scatter(x=d.index,y=d.MACD_Signal,name="Signal"),row=3,col=1)
+            if show_vol: fig.add_trace(go.Bar(x=d.index,y=d.Volume,name="Volume"),row=4,col=1)
+            fig.update_layout(height=900 if show_vol else 780,template="plotly_dark",xaxis_rangeslider_visible=False,legend_orientation="h")
+            st.plotly_chart(fig,use_container_width=True)
+        else:
+            bricks, brick_size = atr_renko(d)
+            if bricks.empty:
+                st.warning("Not enough price movement/history to create Renko bricks.")
             else:
-                st.metric(name, "Unavailable", "Yahoo data unavailable")
-    st.divider()
-    st.markdown("#### Market Movers — Nifty 50 sample")
-    symbols = ["RELIANCE.NS","HDFCBANK.NS","ICICIBANK.NS","INFY.NS","TCS.NS",
-               "ITC.NS","SBIN.NS","BHARTIARTL.NS","LT.NS","TATAMOTORS.NS"]
-    rows = []
-    for symbol in symbols:
-        q = market_quote(symbol)
-        if q:
-            rows.append({"Symbol": symbol.replace(".NS",""), "Price": q[0],
-                         "Change": q[1], "Change %": q[2]})
-    if rows:
-        movers = pd.DataFrame(rows).sort_values("Change %", ascending=False)
-        left, right = st.columns(2)
-        with left:
-            st.markdown("**Gainers**")
-            st.dataframe(movers.head(5), use_container_width=True, hide_index=True)
-        with right:
-            st.markdown("**Losers**")
-            st.dataframe(movers.tail(5).sort_values("Change %"), use_container_width=True, hide_index=True)
+                fig = go.Figure()
+                for _,r in bricks.iterrows():
+                    color = "#00C087" if r.Direction=="Up" else "#F04452"
+                    fig.add_trace(go.Bar(x=[r.Date],y=[brick_size],base=[min(r.Open,r.Close)],
+                        width=None,marker_color=color,showlegend=False,hovertemplate=f"{r.Direction}<br>Open: {r.Open:.2f}<br>Close: {r.Close:.2f}<extra></extra>"))
+                if show_pivot:
+                    for name,val in pv.items(): fig.add_hline(y=val,line_dash="dot",annotation_text=name)
+                if show_fib:
+                    for name,val in fib.items(): fig.add_hline(y=val,line_dash="dash",annotation_text="Fib "+name)
+                fig.update_layout(height=650,template="plotly_dark",title=f"ATR Renko | ATR(14) brick = ₹{brick_size:.2f}",showlegend=False)
+                st.plotly_chart(fig,use_container_width=True)
+                st.info(f"ATR Renko brick size uses latest ATR(14): ₹{brick_size:.2f}. It recalculates when you reload data or change timeframe.")
+
+        st.subheader("Technical Indicator Readings")
+        trend = "Bullish" if last.Close > last.EMA20 > last.EMA50 else ("Bearish" if last.Close < last.EMA20 < last.EMA50 else "Mixed / Wait")
+        rows = [
+            ("RSI (14)", round(float(last.RSI),2) if pd.notna(last.RSI) else "—", "Overbought" if pd.notna(last.RSI) and last.RSI>=70 else ("Oversold" if pd.notna(last.RSI) and last.RSI<=30 else "Neutral")),
+            ("Supertrend (10,3)", round(float(last.Supertrend),2), "Bullish" if last.ST_Direction==1 else "Bearish"),
+            ("ATR (14)", round(float(last.ATR),2), "Volatility"),
+            ("EMA 20 / EMA 50", f"{last.EMA20:.2f} / {last.EMA50:.2f}", trend),
+            ("MACD / Signal", f"{last.MACD:.2f} / {last.MACD_Signal:.2f}", "Bullish momentum" if last.MACD>last.MACD_Signal else "Bearish momentum")
+        ]
+        st.dataframe(pd.DataFrame(rows,columns=["Indicator","Value","Reading"]),use_container_width=True,hide_index=True)
+        with st.expander("Pivot & Fibonacci values"):
+            st.write("Classic pivots use previous completed candle H/L/C.")
+            st.dataframe(pd.DataFrame(list(pv.items()),columns=["Pivot","Price"]),use_container_width=True,hide_index=True)
+            st.write("Fibonacci levels use recent 120-bar high/low range.")
+            st.dataframe(pd.DataFrame(list(fib.items()),columns=["Fib Level","Price"]),use_container_width=True,hide_index=True)
     else:
-        st.warning("Market data could not be loaded. Try Refresh data.")
+        st.info("Enter a Yahoo symbol, choose timeframe and chart type, then click Load Advanced Chart.")
+
+elif page == "Market Snapshot":
+    st.subheader("Market Snapshot")
+    for col,(name,sym) in zip(st.columns(4),[("NIFTY 50","^NSEI"),("BANK NIFTY","^NSEBANK"),("SENSEX","^BSESN"),("INDIA VIX","^INDIAVIX")]):
+        q=get_data(sym,"5d","1d")
+        if not q.empty:
+            c=q.Close.dropna(); now=float(c.iloc[-1]); prev=float(c.iloc[-2]) if len(c)>1 else now
+            col.metric(name,f"{now:,.2f}",f"{now-prev:+.2f} ({(now/prev-1)*100:+.2f}%)")
+        else: col.metric(name,"Unavailable")
+    st.caption("Yahoo Finance data may be delayed or incomplete.")
 
 elif page == "Equity":
     st.subheader("Equity Market")
-    st.caption("Enter Yahoo Finance NSE symbol with .NS suffix.")
-    symbols_text = st.text_input("Symbols (comma separated)", "RELIANCE.NS,HDFCBANK.NS,INFY.NS,TCS.NS,SBIN.NS")
+    syms=st.text_input("Yahoo Finance NSE symbols (.NS)", "RELIANCE.NS,HDFCBANK.NS,ICICIBANK.NS,INFY.NS,TCS.NS,SBIN.NS")
     if st.button("Load Equity Data"):
-        rows = []
-        for symbol in [s.strip().upper() for s in symbols_text.split(",") if s.strip()]:
-            hist = load_history(symbol, "1y")
-            if hist.empty:
-                continue
-            close = hist["Close"].dropna()
-            vol = hist["Volume"].dropna()
-            rows.append({
-                "Symbol": symbol, "LTP": float(close.iloc[-1]),
-                "Change %": float((close.iloc[-1]/close.iloc[-2]-1)*100) if len(close)>1 else 0,
-                "52W High": float(close.max()), "52W Low": float(close.min()),
-                "Volume": int(vol.iloc[-1]) if len(vol) else 0
-            })
-        if rows:
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        else:
-            st.warning("No data returned for the entered symbols.")
-
-elif page == "Charts & Analysis":
-    st.subheader("Charts & Technical Analysis")
-    symbol = st.text_input("Yahoo symbol", "RELIANCE.NS").strip().upper()
-    period = st.selectbox("History", ["1mo","3mo","6mo","1y","2y","5y"], index=3)
-    if st.button("Analyze"):
-        hist = load_history(symbol, period)
-        if hist.empty:
-            st.error("No data available for this symbol.")
-        else:
-            data = add_indicators(hist)
-            last = data.iloc[-1]
-            c1,c2,c3,c4 = st.columns(4)
-            c1.metric("Close", fmt_num(last["Close"]))
-            c2.metric("RSI (14)", fmt_num(last["RSI"]))
-            c3.metric("EMA 20", fmt_num(last["EMA20"]))
-            c4.metric("Relative Volume", fmt_num(last["RelVolume"]))
-            st.line_chart(data[["Close","EMA20","EMA50"]].dropna(), use_container_width=True)
-            st.line_chart(data[["MACD","Signal"]].dropna(), use_container_width=True)
-            rsi = last["RSI"]
-            trend = "Bullish" if last["Close"] > last["EMA20"] > last["EMA50"] else (
-                "Bearish" if last["Close"] < last["EMA20"] < last["EMA50"] else "Mixed / Wait")
-            st.markdown(f"**Rule-based trend:** {trend}")
-            st.markdown(f"**RSI reading:** {fmt_num(rsi)}")
-            if pd.notna(rsi) and rsi >= 70:
-                st.warning("RSI is in the overbought zone; avoid treating this alone as a sell signal.")
-            elif pd.notna(rsi) and rsi <= 30:
-                st.warning("RSI is in the oversold zone; wait for price confirmation.")
-            st.caption("Educational technical analysis only; not a buy/sell recommendation.")
+        out=[]
+        for sym in [s.strip().upper() for s in syms.split(",") if s.strip()]:
+            q=get_data(sym,"1y","1d")
+            if not q.empty:
+                c=q.Close.dropna()
+                out.append({"Symbol":sym,"LTP":float(c.iloc[-1]),"52W High":float(q.High.max()),"52W Low":float(q.Low.min()),"Volume":int(q.Volume.iloc[-1])})
+        if out: st.dataframe(pd.DataFrame(out),use_container_width=True,hide_index=True)
+        else: st.warning("No Yahoo data returned.")
 
 elif page == "Watchlist":
     st.subheader("Watchlist")
-    default = "RELIANCE.NS,HDFCBANK.NS,INFY.NS,TCS.NS,SBIN.NS"
-    symbols_text = st.text_area("Your symbols", default, height=100)
-    rows = []
-    for symbol in [s.strip().upper() for s in symbols_text.split(",") if s.strip()]:
-        q = market_quote(symbol)
-        if q:
-            rows.append({"Symbol": symbol, "Price": q[0], "Change": q[1], "Change %": q[2]})
-    if rows:
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    else:
-        st.info("Enter symbols separated by commas to view the watchlist.")
+    st.text_area("Symbols (comma separated)","RELIANCE.NS,HDFCBANK.NS,INFY.NS,TCS.NS,SBIN.NS")
 
 elif page == "Paper Trading":
     st.subheader("Paper Trading")
-    st.info("Trial simulator only. Orders are not sent to any broker and no real money is used.")
-    if "paper_cash" not in st.session_state:
-        st.session_state.paper_cash = 100000.0
-    if "paper_positions" not in st.session_state:
-        st.session_state.paper_positions = []
-    a,b = st.columns(2)
-    with a:
-        st.metric("Virtual Cash", f"₹ {st.session_state.paper_cash:,.2f}")
-    with b:
-        st.metric("Open Paper Positions", len(st.session_state.paper_positions))
-    with st.form("paper_order"):
-        symbol = st.text_input("Yahoo symbol", "RELIANCE.NS").strip().upper()
-        side = st.selectbox("Side", ["BUY", "SELL"])
-        qty = st.number_input("Quantity", min_value=1, value=1, step=1)
-        submitted = st.form_submit_button("Place Virtual Order")
-    if submitted:
-        q = market_quote(symbol)
-        if not q:
-            st.error("Unable to fetch latest Yahoo price.")
-        else:
-            price = q[0]
-            amount = price * qty
-            if side == "BUY" and amount > st.session_state.paper_cash:
-                st.error("Insufficient virtual cash.")
-            else:
-                st.session_state.paper_cash += (-amount if side == "BUY" else amount)
-                st.session_state.paper_positions.append({
-                    "Time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "Symbol": symbol, "Side": side, "Qty": int(qty), "Price": price
-                })
-                st.success(f"Virtual {side} order recorded at ₹{price:,.2f}.")
-    if st.session_state.paper_positions:
-        st.dataframe(pd.DataFrame(st.session_state.paper_positions), use_container_width=True, hide_index=True)
+    st.info("Trial simulator placeholder. No broker connection or real orders.")
 
 else:
     st.subheader("About ₹ RUPEES")
-    st.write("A standalone online trial trading dashboard using Yahoo Finance through the yfinance Python package.")
-    st.markdown("""
-    - No broker connection and no API key required.
-    - Market data is unofficial, may be delayed, rate-limited, or unavailable.
-    - Options-chain and open-interest data are not guaranteed by Yahoo Finance.
-    - Paper trades are simulated and currently stored only in the active app session.
-    - This app does not execute real trades.
-    """)
-    st.caption("Data source: Yahoo Finance via yfinance. Use for learning and research.")
+    st.markdown("- Free Yahoo Finance via yfinance; no API key or broker connection.\n- Candlestick + ATR(14) Renko charts.\n- Pivot, RSI, Supertrend (10,3), Fibonacci, ATR, EMA/SMA, MACD and Volume.\n- Intraday Yahoo history is limited by interval and may be delayed or unavailable.\n- No real-money orders are executed.")
