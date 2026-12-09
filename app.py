@@ -4,10 +4,18 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from io import BytesIO
+from datetime import date
 
 st.set_page_config(page_title="₹ RUPEES", page_icon="₹", layout="wide")
 st.title("₹ RUPEES")
 st.caption("TRADING TERMINAL | FREE YAHOO FINANCE DATA | ATR RENKO TECHNICAL CHARTS")
+
+INDEXES = {
+    "NIFTY 50": "^NSEI",
+    "BANK NIFTY": "^NSEBANK",
+    "SENSEX": "^BSESN",
+}
 
 TF = {
     "15min": ("60d", "15m", None),
@@ -117,9 +125,114 @@ def atr_renko(d):
             level = nxt
     return pd.DataFrame(bricks, columns=["Date","Open","Close","Direction"]), brick
 
+
+def open_index_chart(symbol):
+    """Navigate from a Market Snapshot index button to its chart."""
+    st.session_state["chart_symbol"] = symbol
+    st.session_state["nav_page"] = "Charts & Analysis"
+    st.session_state["auto_load_chart"] = True
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_yahoo_option_chain(index_symbol):
+    """
+    Try Yahoo Finance's own options endpoint.
+    Yahoo frequently does not publish NSE/BSE index option chains;
+    return an explicit error instead of fabricating strikes.
+    """
+    try:
+        ticker = yf.Ticker(index_symbol)
+        expiries = list(ticker.options or [])
+        if not expiries:
+            return "", pd.DataFrame(), pd.DataFrame(), (
+                "Yahoo Finance did not return option expiry dates for this index."
+            )
+
+        today = date.today()
+        future_expiries = []
+        for expiry_text in expiries:
+            try:
+                expiry_date = pd.to_datetime(expiry_text).date()
+                if expiry_date >= today:
+                    future_expiries.append((expiry_date, expiry_text))
+            except Exception:
+                continue
+
+        if not future_expiries:
+            return "", pd.DataFrame(), pd.DataFrame(), (
+                "Yahoo Finance returned expiries, but none are on or after today's date."
+            )
+
+        expiry_date, expiry_text = sorted(future_expiries)[0]
+        chain = ticker.option_chain(expiry_text)
+        calls = chain.calls.copy() if chain.calls is not None else pd.DataFrame()
+        puts = chain.puts.copy() if chain.puts is not None else pd.DataFrame()
+        if calls.empty and puts.empty:
+            return expiry_text, calls, puts, (
+                "Yahoo Finance returned the expiry date but no CE/PE contracts."
+            )
+        return expiry_text, calls, puts, ""
+    except Exception as exc:
+        return "", pd.DataFrame(), pd.DataFrame(), (
+            f"Yahoo Finance option-chain request failed: {type(exc).__name__}: {exc}"
+        )
+
+
+def select_nearest_strikes(chain, spot, count=20):
+    """Select up to 20 available strikes nearest to the underlying spot."""
+    if chain is None or chain.empty or "strike" not in chain.columns:
+        return pd.DataFrame()
+    out = chain.copy()
+    out["strike"] = pd.to_numeric(out["strike"], errors="coerce")
+    out = out.dropna(subset=["strike"])
+    if out.empty:
+        return out
+    out["_distance_from_atm"] = (out["strike"] - float(spot)).abs()
+    out = out.sort_values(["_distance_from_atm", "strike"]).head(count)
+    out = out.sort_values("strike").drop(columns=["_distance_from_atm"])
+    return out.reset_index(drop=True)
+
+
+def make_option_excel(index_name, index_symbol, expiry, spot, calls, puts):
+    """Create a workbook with separate CE and PE sheets plus a summary."""
+    output = BytesIO()
+    def excel_safe(frame):
+        frame = frame.copy()
+        for column in frame.columns:
+            if pd.api.types.is_datetime64tz_dtype(frame[column]):
+                frame[column] = frame[column].dt.tz_localize(None)
+            elif frame[column].dtype == "object":
+                frame[column] = frame[column].map(
+                    lambda value: value.isoformat() if isinstance(value, pd.Timestamp) and value.tzinfo else value
+                )
+        return frame
+
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        summary = pd.DataFrame([{
+            "Index": index_name,
+            "Yahoo Symbol": index_symbol,
+            "Underlying Spot": spot,
+            "Next Available Expiry": expiry,
+            "Data Source": "Yahoo Finance via yfinance",
+            "Generated Date": date.today().isoformat(),
+            "Note": "Only contracts returned by Yahoo Finance are included."
+        }])
+        summary.to_excel(writer, sheet_name="Summary", index=False)
+        excel_safe(calls).to_excel(writer, sheet_name="CE_20_Strikes", index=False)
+        excel_safe(puts).to_excel(writer, sheet_name="PE_20_Strikes", index=False)
+    output.seek(0)
+    return output.getvalue()
+
+
 with st.sidebar:
     st.header("₹ RUPEES")
-    page = st.radio("Navigation", ["Market Snapshot","Equity","Charts & Analysis","Watchlist","Paper Trading","About"])
+    st.session_state.setdefault("nav_page", "Market Snapshot")
+    page = st.radio(
+        "Navigation",
+        ["Market Snapshot", "Equity", "Charts & Analysis", "Option Strike Analysis",
+         "Watchlist", "Paper Trading", "About"],
+        key="nav_page"
+    )
     st.caption("Yahoo data can be delayed, rate-limited or incomplete.")
     if st.button("Refresh data", use_container_width=True):
         st.cache_data.clear()
@@ -128,7 +241,8 @@ with st.sidebar:
 if page == "Charts & Analysis":
     st.subheader("Advanced Technical Charts")
     a,b = st.columns([2,1])
-    symbol = a.text_input("Yahoo symbol", "RELIANCE.NS").strip().upper()
+    st.session_state.setdefault("chart_symbol", "^NSEI")
+    symbol = a.text_input("Yahoo symbol", key="chart_symbol").strip().upper()
     timeframe = b.selectbox("Timeframe", list(TF.keys()), index=3)
     chart_type = st.radio("Chart type", ["Candlestick", "ATR Renko"], horizontal=True)
     c1,c2,c3,c4,c5 = st.columns(5)
@@ -138,7 +252,9 @@ if page == "Charts & Analysis":
     show_ma = c4.checkbox("Moving Averages", True)
     show_vol = c5.checkbox("Volume", True)
 
-    if st.button("Load Advanced Chart", type="primary"):
+    manual_load = st.button("Load Advanced Chart", type="primary")
+    auto_load = st.session_state.pop("auto_load_chart", False)
+    if manual_load or auto_load:
         period, interval, rule = TF[timeframe]
         raw = get_data(symbol, period, interval)
         raw = resample_data(raw, rule)
@@ -225,13 +341,35 @@ if page == "Charts & Analysis":
 
 elif page == "Market Snapshot":
     st.subheader("Market Snapshot")
-    for col,(name,sym) in zip(st.columns(4),[("NIFTY 50","^NSEI"),("BANK NIFTY","^NSEBANK"),("SENSEX","^BSESN"),("INDIA VIX","^INDIAVIX")]):
-        q=get_data(sym,"5d","1d")
+    market_items = [
+        ("NIFTY 50", "^NSEI"),
+        ("BANK NIFTY", "^NSEBANK"),
+        ("SENSEX", "^BSESN"),
+        ("INDIA VIX", "^INDIAVIX"),
+    ]
+    cards = st.columns(4)
+    for col, (name, sym) in zip(cards, market_items):
+        q = get_data(sym, "5d", "1d")
         if not q.empty:
-            c=q.Close.dropna(); now=float(c.iloc[-1]); prev=float(c.iloc[-2]) if len(c)>1 else now
-            col.metric(name,f"{now:,.2f}",f"{now-prev:+.2f} ({(now/prev-1)*100:+.2f}%)")
-        else: col.metric(name,"Unavailable")
+            c = q.Close.dropna()
+            now = float(c.iloc[-1])
+            prev = float(c.iloc[-2]) if len(c) > 1 else now
+            col.metric(name, f"{now:,.2f}", f"{now-prev:+.2f} ({(now/prev-1)*100:+.2f}%)")
+        else:
+            col.metric(name, "Unavailable")
+        if name in INDEXES:
+            col.button(
+                f"Open {name} Chart",
+                key=f"open_chart_{name}",
+                use_container_width=True,
+                on_click=open_index_chart,
+                args=(sym,)
+            )
     st.caption("Yahoo Finance data may be delayed or incomplete.")
+    st.info(
+        "For NIFTY 50, BANK NIFTY and SENSEX, use the Open Chart button to load "
+        "the index chart. Option strikes are under Option Strike Analysis."
+    )
 
 elif page == "Equity":
     st.subheader("Equity Market")
@@ -256,4 +394,4 @@ elif page == "Paper Trading":
 
 else:
     st.subheader("About ₹ RUPEES")
-    st.markdown("- Free Yahoo Finance via yfinance; no API key or broker connection.\n- Candlestick + ATR(14) Renko charts.\n- Pivot, RSI, Supertrend (10,3), Fibonacci, ATR, EMA/SMA, MACD and Volume.\n- Intraday Yahoo history is limited by interval and may be delayed or unavailable.\n- No real-money orders are executed.")
+    st.markdown("- Free Yahoo Finance via yfinance; no API key or broker connection.\n- Candlestick + ATR(14) Renko charts.\n- Pivot, RSI, Supertrend (10,3), Fibonacci, ATR, EMA/SMA, MACD and Volume.\n- Intraday Yahoo history is limited by interval and may be delayed or unavailable.\n- Yahoo option chains for NSE/BSE indices may be unavailable; the app displays only returned contracts.\n- No real-money orders are executed.")
